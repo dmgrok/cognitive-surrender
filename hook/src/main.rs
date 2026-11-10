@@ -1,65 +1,84 @@
+//! cs-hook: Claude Code hook that times permission prompts.
+//!
+//! Documented event order for a tool call (code.claude.com/docs/en/hooks):
+//!   PreToolUse -> [PermissionRequest -> you decide] -> PostToolUse | PostToolUseFailure
+//! An auto-mode classifier denial fires PermissionDenied instead. A denial you make
+//! in the dialog fires no tool event at all, so prompted calls that never complete
+//! are closed as `denied` when the turn ends (Stop / UserPromptSubmit / SessionEnd).
+//!
+//! Privacy: no command text, file content, cwd or user name is ever written to disk.
+//! Transient state keeps only the tool name, sizes, and a salted SHA-256 of the input
+//! (used to pair PermissionRequest, which has no tool_use_id, with its call).
+//! The hook prints nothing and always exits 0.
+
 use chrono::Utc;
 use hex::encode as hex_encode;
-use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-// ── Data structures ──────────────────────────────────────────────────────────
+// ── Input ────────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 struct HookInput {
     hook_event_name: Option<String>,
     tool_name: Option<String>,
     tool_input: Option<Value>,
+    tool_use_id: Option<String>,
     session_id: Option<String>,
-    cwd: Option<String>,
+    permission_mode: Option<String>,
+    agent_id: Option<String>,
+    duration_ms: Option<i64>,
 }
 
+// ── State and output records ────────────────────────────────────────────────
+
+/// One tool call seen at PreToolUse (or a prompt that could not be paired: an orphan).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PendingEvent {
+struct CallRecord {
     ts: i64,
     tool: String,
-    input_hash: String,
-    summary: String,
-    input_len: usize,
+    hash: String,
+    len: usize,
+    complexity: f64,
+    mode: Option<String>,
+    agent: bool,
+}
+
+/// Written next to a call record when its permission prompt appears.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PromptMark {
+    ts: i64,
+    mode: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 struct Decision {
+    v: u8,
     ts: i64,
     sid: String,
+    agent: bool,
     tool: String,
-    summary: String,
-    len: usize,
+    mode: Option<String>,
+    verdict: String,
+    cause: Option<String>,
     time_ms: Option<i64>,
     complexity: f64,
     threshold_ms: i64,
-    verdict: String,
-    user: String,
-    cwd: Option<String>,
-    bypass_rule: Option<String>,
+    len: usize,
 }
 
-#[derive(Debug, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct StatusCache {
-    day_counts: HashMap<String, u32>,
-    session_counts: HashMap<String, u32>,
-    updated_at: i64,
-}
-
-// ── Tool weight & scoring ────────────────────────────────────────────────────
+// ── Scoring ──────────────────────────────────────────────────────────────────
 
 fn tool_weight(name: &str) -> f64 {
     match name {
-        "Bash" => 0.85,
+        "Bash" | "PowerShell" => 0.85,
         "Write" => 0.75,
         "MultiEdit" => 0.70,
-        "Edit" => 0.65,
+        "Edit" | "NotebookEdit" => 0.65,
         "WebFetch" => 0.25,
         "WebSearch" => 0.15,
         "Read" => 0.10,
@@ -70,7 +89,7 @@ fn tool_weight(name: &str) -> f64 {
 
 const CODE_PATTERN: &str = "function|class|import|export|const |let |def |async |await ";
 
-fn compute_complexity(tool: &str, input: &str) -> f64 {
+pub fn compute_complexity(tool: &str, input: &str) -> f64 {
     let mut score = tool_weight(tool);
     if input.len() > 500 { score += 0.10; }
     if input.len() > 2000 { score += 0.10; }
@@ -78,398 +97,418 @@ fn compute_complexity(tool: &str, input: &str) -> f64 {
     score.min(1.0)
 }
 
-fn threshold_ms(complexity: f64) -> i64 {
+pub fn threshold_ms(complexity: f64) -> i64 {
     (1000.0 + complexity * 5000.0).round() as i64
 }
 
-// ── Bypass rule detection ────────────────────────────────────────────────────
-
-fn load_allow_rules(home: &Path) -> Vec<(String, String)> {
-    // Returns vec of (pattern, source_file)
-    // Order: local overrides first, then user, then managed (corp policy)
-    let files = [
-        (home.join(".claude/settings.local.json"), "settings.local.json"),
-        (home.join(".claude/settings.json"), "settings.json"),
-        (home.join(".claude/managed-settings.json"), "managed-settings.json"),
-    ];
-    let mut rules = Vec::new();
-    for (path, label) in &files {
-        if let Ok(content) = fs::read_to_string(path) {
-            if let Ok(v) = serde_json::from_str::<Value>(&content) {
-                // Explicit allow rules
-                if let Some(allow) = v.get("permissions").and_then(|p| p.get("allow")).and_then(|a| a.as_array()) {
-                    for rule in allow {
-                        if let Some(s) = rule.as_str() {
-                            rules.push((s.to_string(), label.to_string()));
-                        }
-                    }
-                }
-                // defaultMode: auto-accept acts as a wildcard allow for everything
-                if v.get("defaultMode").and_then(|m| m.as_str()) == Some("auto-accept") {
-                    rules.push(("*(auto-accept mode)".to_string(), label.to_string()));
-                }
-                // sandbox.autoAllowBashIfSandboxed: true auto-allows all Bash when sandboxed
-                if v.get("sandbox")
-                    .and_then(|s| s.get("autoAllowBashIfSandboxed"))
-                    .and_then(|b| b.as_bool())
-                    == Some(true)
-                {
-                    rules.push(("Bash(*) [sandbox autoAllow]".to_string(), label.to_string()));
-                }
-            }
-        }
-    }
-    rules
+/// Tools that never show a permission prompt in any mode (reads and internal bookkeeping).
+fn is_read_only(tool: &str) -> bool {
+    matches!(
+        tool,
+        "Read" | "Glob" | "Grep" | "LS" | "NotebookRead" | "TodoRead" | "TodoWrite"
+            | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" | "TaskOutput"
+            | "BashOutput" | "ToolSearch" | "ListMcpResourcesTool" | "ReadMcpResourceTool"
+    )
 }
 
-fn match_bypass_rule(tool: &str, input: &str, rules: &[(String, String)]) -> Option<String> {
-    // Build a representation like "Bash(git status)" to match against rules
-    let tool_call = format!("{}({})", tool, input.chars().take(200).collect::<String>());
-
-    for (pattern, source) in rules {
-        if pattern_matches(pattern, &tool_call) {
-            return Some(format!("{} in {}", pattern, source));
-        }
-    }
-    None
+/// Answering Claude's question is not approving a tool call: kept out of every rate.
+fn is_question(tool: &str) -> bool {
+    tool == "AskUserQuestion"
 }
 
-fn pattern_matches(pattern: &str, _tool_call: &str) -> bool {
-    // Auto-accept mode sentinel matches everything
-    if pattern.starts_with("*(") { return true; }
+/// Why a call ran without a prompt, from the documented permission modes.
+fn bypass_cause(tool: &str, mode: Option<&str>) -> &'static str {
+    if is_read_only(tool) {
+        return "read_only";
+    }
+    match mode {
+        Some("auto") => "auto_mode",
+        Some("acceptEdits") => "accept_edits",
+        Some("bypassPermissions") => "bypass_permissions",
+        Some("plan") => "plan_mode",
+        // default and dontAsk only run unprompted calls that an allow rule covers
+        _ => "allow_rule",
+    }
+}
 
-    let tool_call = _tool_call;
-    if pattern.ends_with("(*)") {
-        // e.g. "Bash(*)" — match any Bash call
-        let prefix = &pattern[..pattern.len() - 3];
-        tool_call.starts_with(&format!("{}(", prefix))
-    } else if pattern.ends_with('*') {
-        // e.g. "mcp__playwright__*"
-        tool_call.starts_with(&pattern[..pattern.len() - 1])
+// ── Paths and helpers ────────────────────────────────────────────────────────
+
+fn data_dir(home: &Path) -> PathBuf { home.join(".cognitive-surrender") }
+fn decisions_dir(home: &Path) -> PathBuf { data_dir(home).join("decisions") }
+fn state_root(home: &Path) -> PathBuf { data_dir(home).join("state") }
+
+fn safe_name(s: &str) -> String {
+    let out: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(80)
+        .collect();
+    if out.is_empty() { "unknown".to_string() } else { out }
+}
+
+fn session_dir(home: &Path, sid: &str) -> PathBuf { state_root(home).join(safe_name(sid)) }
+fn calls_dir(home: &Path, sid: &str) -> PathBuf { session_dir(home, sid).join("calls") }
+fn orphans_dir(home: &Path, sid: &str) -> PathBuf { session_dir(home, sid).join("orphans") }
+
+/// Per-install random salt so short inputs (e.g. `ls`) can't be recovered from a hash.
+fn salt(home: &Path) -> String {
+    let path = data_dir(home).join("salt");
+    if let Ok(s) = fs::read_to_string(&path) {
+        let s = s.trim().to_string();
+        if !s.is_empty() { return s; }
+    }
+    let mut bytes = [0u8; 16];
+    let ok = fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_ok();
+    let fresh = if ok {
+        hex_encode(bytes)
     } else {
-        tool_call == pattern || tool_call.starts_with(&format!("{}(", pattern.split('(').next().unwrap_or("")))
+        hex_encode(Sha256::digest(format!("{}-{}", Utc::now().timestamp_nanos_opt().unwrap_or(0), std::process::id()).as_bytes()))
+    };
+    if let Ok(mut f) = OpenOptions::new().write(true).create_new(true).open(&path) {
+        let _ = f.write_all(fresh.as_bytes());
+        return fresh;
+    }
+    // Another hook process created it first: use theirs.
+    fs::read_to_string(&path).map(|s| s.trim().to_string()).unwrap_or(fresh)
+}
+
+/// Salted hash of the whole input. Never truncates the string, so no UTF-8 boundary issue.
+fn input_hash(salt: &str, input: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(salt.as_bytes());
+    h.update([0u8]);
+    h.update(input.as_bytes());
+    hex_encode(&h.finalize()[..8])
+}
+
+/// Truncate to at most `max` bytes on a char boundary (kept for any future display use).
+pub fn truncate_on_char_boundary(s: &str, max: usize) -> &str {
+    if s.len() <= max { return s; }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) { end -= 1; }
+    &s[..end]
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(p: &Path) -> Option<T> {
+    fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok())
+}
+
+fn write_json<T: Serialize>(p: &Path, v: &T) {
+    if let Some(dir) = p.parent() { let _ = fs::create_dir_all(dir); }
+    // write to temp then rename: readers never see a half-written file
+    let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+    if let Ok(s) = serde_json::to_string(v) {
+        if fs::write(&tmp, s).is_ok() { let _ = fs::rename(&tmp, p); }
     }
 }
 
-// ── Path helpers ─────────────────────────────────────────────────────────────
-
-fn data_dir(home: &Path) -> PathBuf {
-    home.join(".cognitive-surrender")
+fn append_decision(home: &Path, d: &Decision, now: i64) {
+    let dir = decisions_dir(home);
+    let _ = fs::create_dir_all(&dir);
+    let day = chrono::DateTime::from_timestamp_millis(now)
+        .unwrap_or_else(Utc::now)
+        .format("%Y-%m-%d")
+        .to_string();
+    if let (Ok(mut f), Ok(line)) = (
+        OpenOptions::new().create(true).append(true).open(dir.join(format!("{}.jsonl", day))),
+        serde_json::to_string(d),
+    ) {
+        // single write of one line: O_APPEND keeps concurrent writers from interleaving
+        let _ = f.write_all(format!("{}\n", line).as_bytes());
+    }
 }
 
-fn decisions_dir(home: &Path) -> PathBuf {
-    data_dir(home).join("decisions")
-}
-
-fn pending_dir(home: &Path) -> PathBuf {
-    data_dir(home).join("pending")
-}
-
-fn decisions_file(home: &Path) -> PathBuf {
-    let today = Utc::now().format("%Y-%m-%d").to_string();
-    decisions_dir(home).join(format!("{}.jsonl", today))
-}
-
-fn pending_file(home: &Path, session_id: &str) -> PathBuf {
-    // Sanitize session_id for use as filename
-    let safe: String = session_id.chars().filter(|c| c.is_alphanumeric() || *c == '-').take(40).collect();
-    pending_dir(home).join(format!("{}.jsonl", safe))
-}
-
-fn status_file(home: &Path) -> PathBuf {
-    data_dir(home).join("status.json")
-}
-
-// ── Input hash ───────────────────────────────────────────────────────────────
-
-fn input_hash(input: &str) -> String {
-    let truncated = &input[..input.len().min(500)];
-    let mut hasher = Sha256::new();
-    hasher.update(truncated.as_bytes());
-    hex_encode(&hasher.finalize()[..8]) // 8 bytes = 16 hex chars, plenty for correlation
-}
-
-fn input_summary(input: &str) -> String {
-    input.chars().take(120).collect::<String>().replace('\n', " ").replace('\t', " ")
-}
-
-fn get_user() -> String {
-    std::process::Command::new("git")
-        .args(["config", "user.name"])
-        .output()
-        .ok()
-        .and_then(|o| if o.status.success() { Some(String::from_utf8_lossy(&o.stdout).trim().to_string()) } else { None })
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| std::env::var("USER").unwrap_or_else(|_| "unknown".to_string()))
-}
-
-// ── Status cache ──────────────────────────────────────────────────────────────
-
-fn update_status(home: &Path, session_id: &str, verdict: &str) {
-    let path = status_file(home);
-    let mut cache: StatusCache = fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+fn list_json(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = fs::read_dir(dir)
+        .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect())
         .unwrap_or_default();
+    v.retain(|p| p.extension().map(|e| e == "json").unwrap_or(false));
+    v
+}
 
-    // Day counts are for today; reset if stale
-    let today_key = Utc::now().format("%Y-%m-%d").to_string();
-    let cache_date = if cache.updated_at > 0 {
-        chrono::DateTime::from_timestamp_millis(cache.updated_at)
-            .map(|dt: chrono::DateTime<Utc>| dt.format("%Y-%m-%d").to_string())
-            .unwrap_or_default()
-    } else {
-        String::new()
+fn prompt_path(call: &Path) -> PathBuf { call.with_extension("prompt") }
+
+// ── Event handlers ───────────────────────────────────────────────────────────
+
+struct Ctx<'a> {
+    home: &'a Path,
+    now: i64,
+    sid: String,
+    tool: String,
+    mode: Option<String>,
+    agent: bool,
+    input_str: String,
+    hash: String,
+}
+
+fn on_pre_tool_use(c: &Ctx, tool_use_id: Option<&str>) {
+    let Some(id) = tool_use_id else { return };
+    let rec = CallRecord {
+        ts: c.now,
+        tool: c.tool.clone(),
+        hash: c.hash.clone(),
+        len: c.input_str.len(),
+        complexity: compute_complexity(&c.tool, &c.input_str),
+        mode: c.mode.clone(),
+        agent: c.agent,
     };
-    if cache_date != today_key {
-        cache.day_counts.clear();
-        // Don't clear session counts — those are per-session not per-day
-    }
+    write_json(&calls_dir(c.home, &c.sid).join(format!("{}.json", safe_name(id))), &rec);
+}
 
-    *cache.day_counts.entry(verdict.to_string()).or_insert(0) += 1;
-    *cache.session_counts.entry(format!("{}:{}", session_id, verdict)).or_insert(0) += 1;
-
-    // Build simplified session counts (just the current session's verdicts)
-    let mut session_verdicts: HashMap<String, u32> = HashMap::new();
-    for (k, v) in &cache.session_counts {
-        if k.starts_with(&format!("{}:", session_id)) {
-            let verd = k.splitn(2, ':').nth(1).unwrap_or("");
-            *session_verdicts.entry(verd.to_string()).or_insert(0) += v;
+/// Atomically claim a call for this prompt: create_new on the marker succeeds for one process only.
+fn try_claim(call: &Path, mark: &PromptMark) -> bool {
+    let p = prompt_path(call);
+    match OpenOptions::new().write(true).create_new(true).open(&p) {
+        Ok(mut f) => {
+            let _ = f.write_all(serde_json::to_string(mark).unwrap_or_default().as_bytes());
+            true
         }
-    }
-
-    let out = json!({
-        "dayCounts": cache.day_counts,
-        "sessionCounts": session_verdicts,
-        "updatedAt": Utc::now().timestamp_millis(),
-    });
-
-    if let Ok(mut f) = File::create(&path) {
-        let _ = write!(f, "{}", out);
+        Err(_) => false,
     }
 }
 
-// ── Core logic ───────────────────────────────────────────────────────────────
+fn on_permission_request(c: &Ctx) {
+    let mark = PromptMark { ts: c.now, mode: c.mode.clone() };
+    let dir = calls_dir(c.home, &c.sid);
+    let mut open: Vec<(PathBuf, CallRecord)> = list_json(&dir)
+        .into_iter()
+        .filter(|p| !prompt_path(p).exists())
+        .filter_map(|p| read_json::<CallRecord>(&p).map(|r| (p, r)))
+        .filter(|(_, r)| r.tool == c.tool)
+        .collect();
+    open.sort_by_key(|(_, r)| r.ts);
 
-fn handle_permission_request(home: &Path, input: &HookInput, input_str: &str, now: i64) {
-    let tool = input.tool_name.as_deref().unwrap_or("Unknown");
-    let session_id = input.session_id.as_deref().unwrap_or("unknown");
-    let hash = input_hash(input_str);
-    let summary = input_summary(input_str);
-    let len = input_str.len();
-
-    let event = PendingEvent { ts: now, tool: tool.to_string(), input_hash: hash, summary, input_len: len };
-
-    let pdir = pending_dir(home);
-    let _ = fs::create_dir_all(&pdir);
-    let pfile = pending_file(home, session_id);
-
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&pfile) {
-        if let Ok(line) = serde_json::to_string(&event) {
-            let _ = writeln!(f, "{}", line);
-        }
+    // 1) exact match on tool + input hash, oldest first (parallel identical calls are FIFO)
+    for (p, r) in &open {
+        if r.hash == c.hash && try_claim(p, &mark) { return; }
     }
-}
+    // 2) input may differ between events (e.g. ExitPlanMode injects the plan):
+    //    accept a tool-name match only when it is unambiguous
+    if open.len() == 1 && try_claim(&open[0].0, &mark) { return; }
 
-// Tools that only emit PermissionRequest + PostToolUse (no PreToolUse).
-// For these, PostToolUse is used as the completion signal instead of PreToolUse.
-fn is_meta_tool(tool: &str) -> bool {
-    matches!(tool, "AskUserQuestion" | "ExitPlanMode" | "Skill" | "EnterPlanMode")
-}
-
-fn handle_pre_tool_use(home: &Path, input: &HookInput, input_str: &str, now: i64, rules: &[(String, String)]) {
-    let tool = input.tool_name.as_deref().unwrap_or("Unknown");
-
-    // Meta-tools don't get PreToolUse — their decisions are recorded by handle_post_tool_use.
-    if is_meta_tool(tool) { return; }
-
-    let session_id = input.session_id.as_deref().unwrap_or("unknown");
-    let hash = input_hash(input_str);
-    let complexity = compute_complexity(tool, input_str);
-    let thresh = threshold_ms(complexity);
-    let user = get_user();
-    let cwd = input.cwd.clone();
-
-    // Try to correlate with a pending PermissionRequest
-    let pfile = pending_file(home, session_id);
-    let matched = find_and_remove_pending(&pfile, tool, &hash);
-
-    let (time_ms, verdict, bypass_rule) = if let Some(pending) = matched {
-        let delta = now - pending.ts;
-        let v = if delta >= thresh { "reviewed" } else { "rubber_stamped" };
-        (Some(delta), v.to_string(), None)
-    } else {
-        // No prompt was shown — bypassed by config
-        let rule = match_bypass_rule(tool, input_str, rules);
-        (None, "bypassed".to_string(), rule)
+    // 3) no PreToolUse record (hook added mid-session, or event not sent): keep an orphan
+    let rec = CallRecord {
+        ts: c.now,
+        tool: c.tool.clone(),
+        hash: c.hash.clone(),
+        len: c.input_str.len(),
+        complexity: compute_complexity(&c.tool, &c.input_str),
+        mode: c.mode.clone(),
+        agent: c.agent,
     };
+    write_json(
+        &orphans_dir(c.home, &c.sid).join(format!("{}-{}.json", c.now, &c.hash)),
+        &rec,
+    );
+}
 
-    let decision = Decision {
-        ts: now,
-        sid: session_id.to_string(),
-        tool: tool.to_string(),
-        summary: input_summary(input_str),
-        len: input_str.len(),
+fn claim_orphan(c: &Ctx) -> Option<CallRecord> {
+    let dir = orphans_dir(c.home, &c.sid);
+    let mut cands: Vec<(PathBuf, CallRecord)> = list_json(&dir)
+        .into_iter()
+        .filter_map(|p| read_json::<CallRecord>(&p).map(|r| (p, r)))
+        .filter(|(_, r)| r.tool == c.tool)
+        .collect();
+    cands.sort_by_key(|(_, r)| r.ts);
+    let pick = cands.iter().find(|(_, r)| r.hash == c.hash).cloned()
+        .or_else(|| if cands.len() == 1 { Some(cands[0].clone()) } else { None });
+    let (p, r) = pick?;
+    // remove_file succeeds for exactly one process: that is the claim
+    fs::remove_file(&p).ok().map(|_| r)
+}
+
+fn decision(c: &Ctx, verdict: &str, cause: Option<&str>, time_ms: Option<i64>, complexity: f64, len: usize, mode: Option<String>) -> Decision {
+    Decision {
+        v: 2,
+        ts: c.now,
+        sid: c.sid.clone(),
+        agent: c.agent,
+        tool: c.tool.clone(),
+        mode,
+        verdict: verdict.to_string(),
+        cause: cause.map(|s| s.to_string()),
         time_ms,
         complexity,
-        threshold_ms: thresh,
-        verdict: verdict.clone(),
-        user,
-        cwd,
-        bypass_rule,
-    };
+        threshold_ms: threshold_ms(complexity),
+        len,
+    }
+}
 
-    // Append to daily JSONL
-    let ddir = decisions_dir(home);
-    let _ = fs::create_dir_all(&ddir);
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(decisions_file(home)) {
-        if let Ok(line) = serde_json::to_string(&decision) {
-            let _ = writeln!(f, "{}", line);
+fn on_post_tool_use(c: &Ctx, tool_use_id: Option<&str>, duration_ms: Option<i64>) {
+    let mut call: Option<CallRecord> = None;
+    let mut prompt: Option<PromptMark> = None;
+
+    if let Some(id) = tool_use_id {
+        let p = calls_dir(c.home, &c.sid).join(format!("{}.json", safe_name(id)));
+        call = read_json(&p);
+        prompt = read_json(&prompt_path(&p));
+        let _ = fs::remove_file(prompt_path(&p));
+        let _ = fs::remove_file(&p);
+    }
+    if prompt.is_none() {
+        if let Some(o) = claim_orphan(c) {
+            prompt = Some(PromptMark { ts: o.ts, mode: o.mode.clone() });
+            if call.is_none() { call = Some(o); }
         }
     }
 
-    // Update status cache
-    update_status(home, session_id, &verdict);
+    let complexity = call.as_ref().map(|r| r.complexity).unwrap_or_else(|| compute_complexity(&c.tool, &c.input_str));
+    let len = call.as_ref().map(|r| r.len).unwrap_or(c.input_str.len());
+    let mode = prompt.as_ref().and_then(|p| p.mode.clone())
+        .or_else(|| call.as_ref().and_then(|r| r.mode.clone()))
+        .or_else(|| c.mode.clone());
+
+    let d = match prompt {
+        Some(pm) => {
+            // decision moment = tool start = now - execution time (docs: duration_ms
+            // excludes time spent in permission prompts and PreToolUse hooks)
+            let decided_at = c.now - duration_ms.unwrap_or(0).max(0);
+            let t = (decided_at - pm.ts).max(0);
+            let verdict = if is_question(&c.tool) {
+                "answered"
+            } else if t >= threshold_ms(complexity) {
+                "reviewed"
+            } else {
+                "rubber_stamped"
+            };
+            decision(c, verdict, None, Some(t), complexity, len, mode)
+        }
+        None => {
+            if is_question(&c.tool) {
+                decision(c, "answered", None, None, complexity, len, mode)
+            } else {
+                let cause = bypass_cause(&c.tool, mode.as_deref());
+                decision(c, "bypassed", Some(cause), None, complexity, len, mode)
+            }
+        }
+    };
+    append_decision(c.home, &d, c.now);
 }
 
-fn handle_post_tool_use(home: &Path, input: &HookInput, input_str: &str, now: i64) {
-    let tool = input.tool_name.as_deref().unwrap_or("Unknown");
+fn on_permission_denied(c: &Ctx, tool_use_id: Option<&str>) {
+    let mut call: Option<CallRecord> = None;
+    if let Some(id) = tool_use_id {
+        let p = calls_dir(c.home, &c.sid).join(format!("{}.json", safe_name(id)));
+        call = read_json(&p);
+        let _ = fs::remove_file(prompt_path(&p));
+        let _ = fs::remove_file(&p);
+    }
+    let complexity = call.as_ref().map(|r| r.complexity).unwrap_or_else(|| compute_complexity(&c.tool, &c.input_str));
+    let len = call.as_ref().map(|r| r.len).unwrap_or(c.input_str.len());
+    let d = decision(c, "auto_denied", Some("auto_mode"), None, complexity, len, c.mode.clone());
+    append_decision(c.home, &d, c.now);
+}
 
-    // Only handle meta-tools here; regular tools are handled by PreToolUse.
-    if !is_meta_tool(tool) { return; }
+/// Prompted calls with no PostToolUse by the end of the turn were refused in the dialog.
+/// `main_only`: at turn end only close main-thread calls (subagents may still be running).
+/// Entries older than `ttl_ms` are closed regardless.
+const STALE_TTL_MS: i64 = 6 * 60 * 60 * 1000;
 
-    let session_id = input.session_id.as_deref().unwrap_or("unknown");
-    let hash = input_hash(input_str);
-    let complexity = compute_complexity(tool, input_str);
-    let thresh = threshold_ms(complexity);
-    let user = get_user();
-    let cwd = input.cwd.clone();
+fn sweep_session(home: &Path, sid: &str, now: i64, main_only: bool) {
+    let dir = calls_dir(home, sid);
+    for p in list_json(&dir) {
+        let Some(r) = read_json::<CallRecord>(&p) else { let _ = fs::remove_file(&p); continue };
+        let stale = now - r.ts > STALE_TTL_MS;
+        if !(stale || (!main_only || !r.agent)) { continue; }
+        let pp = prompt_path(&p);
+        if let Some(pm) = read_json::<PromptMark>(&pp) {
+            if !is_question(&r.tool) {
+                let d = Decision {
+                    v: 2, ts: now, sid: sid.to_string(), agent: r.agent, tool: r.tool.clone(),
+                    mode: pm.mode.clone().or(r.mode.clone()), verdict: "denied".into(), cause: None,
+                    time_ms: None, complexity: r.complexity, threshold_ms: threshold_ms(r.complexity), len: r.len,
+                };
+                append_decision(home, &d, now);
+            }
+        }
+        // unprompted calls that never completed (blocked or interrupted) are dropped
+        let _ = fs::remove_file(&pp);
+        let _ = fs::remove_file(&p);
+    }
+    let odir = orphans_dir(home, sid);
+    for p in list_json(&odir) {
+        let Some(r) = read_json::<CallRecord>(&p) else { let _ = fs::remove_file(&p); continue };
+        let stale = now - r.ts > STALE_TTL_MS;
+        if !(stale || (!main_only || !r.agent)) { continue; }
+        if !is_question(&r.tool) {
+            let d = Decision {
+                v: 2, ts: now, sid: sid.to_string(), agent: r.agent, tool: r.tool.clone(),
+                mode: r.mode.clone(), verdict: "denied".into(), cause: None, time_ms: None,
+                complexity: r.complexity, threshold_ms: threshold_ms(r.complexity), len: r.len,
+            };
+            append_decision(home, &d, now);
+        }
+        let _ = fs::remove_file(&p);
+    }
+}
 
-    let pfile = pending_file(home, session_id);
-    let matched = find_and_remove_pending(&pfile, tool, &hash);
-
-    // Meta-tools are never auto-bypassed — if there's no pending event, skip recording.
-    // (Means the hook missed the PermissionRequest, e.g. hook wasn't running yet.)
-    let Some(pending) = matched else { return };
-
-    let delta = now - pending.ts;
-    let verdict = if delta >= thresh { "reviewed" } else { "rubber_stamped" };
-
-    let decision = Decision {
-        ts: now,
-        sid: session_id.to_string(),
-        tool: tool.to_string(),
-        summary: input_summary(input_str),
-        len: input_str.len(),
-        time_ms: Some(delta),
-        complexity,
-        threshold_ms: thresh,
-        verdict: verdict.to_string(),
-        user,
-        cwd,
-        bypass_rule: None,
-    };
-
-    let ddir = decisions_dir(home);
-    let _ = fs::create_dir_all(&ddir);
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(decisions_file(home)) {
-        if let Ok(line) = serde_json::to_string(&decision) {
-            let _ = writeln!(f, "{}", line);
+/// Remove state of sessions untouched for over a day (crashed or closed without SessionEnd).
+fn cleanup_old_sessions(home: &Path, now: i64) {
+    let Ok(rd) = fs::read_dir(state_root(home)) else { return };
+    for e in rd.flatten() {
+        let sid = e.file_name().to_string_lossy().to_string();
+        let newest = [calls_dir(home, &sid), orphans_dir(home, &sid)]
+            .iter()
+            .flat_map(|d| list_json(d))
+            .filter_map(|p| read_json::<CallRecord>(&p).map(|r| r.ts))
+            .max();
+        match newest {
+            Some(ts) if now - ts <= 24 * 60 * 60 * 1000 => {}
+            Some(_) => sweep_session(home, &sid, now, false),
+            None => { let _ = fs::remove_dir_all(e.path()); }
         }
     }
-
-    update_status(home, session_id, verdict);
 }
 
-const PENDING_TTL_MS: i64 = 30 * 60 * 1000; // 30 minutes
+// ── Entry ────────────────────────────────────────────────────────────────────
 
-fn find_and_remove_pending(pfile: &Path, tool: &str, hash: &str) -> Option<PendingEvent> {
-    if !pfile.exists() { return None; }
+pub fn handle(home: &Path, raw: &str, now: i64) {
+    let input: HookInput = match serde_json::from_str(raw) { Ok(v) => v, Err(_) => return };
+    let Some(event) = input.hook_event_name.clone() else { return };
+    let sid = input.session_id.clone().unwrap_or_else(|| "unknown".into());
 
-    let content = fs::read_to_string(pfile).ok()?;
-    let now = Utc::now().timestamp_millis();
-
-    // Parse all lines, dropping malformed and expired entries
-    let parsed: Vec<(usize, PendingEvent)> = content.lines().enumerate()
-        .filter_map(|(i, line)| {
-            let ev: PendingEvent = serde_json::from_str(line).ok()?;
-            if now - ev.ts > PENDING_TTL_MS { return None; } // expired
-            Some((i, ev))
-        })
-        .collect();
-
-    // Find the most recent matching event among the live ones
-    let match_idx = parsed.iter().rev()
-        .find(|(_, ev)| ev.tool == tool && ev.input_hash == hash)
-        .map(|(i, _)| *i);
-
-    let matched_orig_idx = match_idx?;
-    let matched = parsed.iter().find(|(i, _)| *i == matched_orig_idx)
-        .map(|(_, ev)| ev.clone())?;
-
-    // Rewrite file: keep live entries except the matched one
-    let remaining: Vec<String> = parsed.iter()
-        .filter(|(i, _)| *i != matched_orig_idx)
-        .map(|(_, ev)| serde_json::to_string(ev).unwrap_or_default())
-        .collect();
-
-    if remaining.is_empty() {
-        let _ = fs::remove_file(pfile);
-    } else {
-        let _ = fs::write(pfile, remaining.join("\n") + "\n");
+    match event.as_str() {
+        "PreToolUse" | "PermissionRequest" | "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => {}
+        "Stop" | "UserPromptSubmit" => { sweep_session(home, &sid, now, true); return; }
+        "SessionEnd" => { sweep_session(home, &sid, now, false); cleanup_old_sessions(home, now); return; }
+        _ => return,
     }
 
-    Some(matched)
-}
-
-// ── Main ──────────────────────────────────────────────────────────────────────
-
-fn main() {
-    let home = dirs_home();
-
-    // Read stdin
-    let mut raw = String::new();
-    let _ = io::stdin().read_to_string(&mut raw);
-
-    let input: HookInput = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-
-    let event = match input.hook_event_name.as_deref() {
-        Some(e) => e,
-        None => return,
-    };
-
-    if !["PermissionRequest", "PreToolUse", "PostToolUse"].contains(&event) {
-        return;
-    }
-
-    let now = Utc::now().timestamp_millis();
-
-    // Flatten tool_input to a string
+    let _ = fs::create_dir_all(data_dir(home));
     let input_str = match &input.tool_input {
         Some(Value::String(s)) => s.clone(),
         Some(v) => v.to_string(),
         None => String::new(),
     };
-
-    // Load allow rules once (not needed for PostToolUse but cheap)
-    let rules = load_allow_rules(&home);
-
-    // Ensure base dirs exist
-    let _ = fs::create_dir_all(data_dir(&home));
-
-    match event {
-        "PermissionRequest" => handle_permission_request(&home, &input, &input_str, now),
-        "PreToolUse" => handle_pre_tool_use(&home, &input, &input_str, now, &rules),
-        "PostToolUse" => handle_post_tool_use(&home, &input, &input_str, now),
+    let salt = salt(home);
+    let c = Ctx {
+        home,
+        now,
+        sid: sid.clone(),
+        tool: input.tool_name.clone().unwrap_or_else(|| "Unknown".into()),
+        mode: input.permission_mode.clone(),
+        agent: input.agent_id.is_some(),
+        hash: input_hash(&salt, &input_str),
+        input_str,
+    };
+    let id = input.tool_use_id.as_deref();
+    match event.as_str() {
+        "PreToolUse" => on_pre_tool_use(&c, id),
+        "PermissionRequest" => on_permission_request(&c),
+        "PostToolUse" | "PostToolUseFailure" => on_post_tool_use(&c, id, input.duration_ms),
+        "PermissionDenied" => on_permission_denied(&c, id),
         _ => {}
     }
 }
 
-fn dirs_home() -> PathBuf {
-    std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+fn main() {
+    let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("/tmp"));
+    let mut raw = String::new();
+    let _ = io::stdin().read_to_string(&mut raw);
+    let now = Utc::now().timestamp_millis();
+    // Never fail the user's tool call because of a measurement bug.
+    let _ = std::panic::catch_unwind(|| handle(&home, &raw, now));
 }
+
+#[cfg(test)]
+mod tests;

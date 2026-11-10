@@ -4,34 +4,34 @@ export interface ProvocationContext {
   rubberStampedCount: number;
   bypassedCount: number;
   reviewedCount: number;
-  fastestRubberStamp: { tool: string; ms: number; summary: string } | null;
+  // Tool name and time only: command text is never stored or shown.
+  fastestRubberStamp: { tool: string; ms: number } | null;
+  deniedCount?: number;
   worstTool: string | null;
   avgDecisionTime: number | null;
 }
 
 export function getProvocation(ctx: ProvocationContext): string {
   const { csi, totalDecisions, rubberStampedCount, bypassedCount, fastestRubberStamp } = ctx;
+  const deniedCount = ctx.deniedCount ?? 0;
   const human = totalDecisions - bypassedCount;
 
   const lines: string[] = [];
 
-  lines.push(`You approved ${totalDecisions} tool calls.`);
+  lines.push(`Claude Code made ${totalDecisions} tool calls that needed a decision.`);
 
   if (bypassedCount > 0) {
     const pct = Math.round((bypassedCount / totalDecisions) * 100);
-    lines.push(`${bypassedCount} (${pct}%) were bypassed — Claude never even asked you.`);
+    lines.push(`${bypassedCount} (${pct}%) never asked you: your mode, rules or the auto classifier decided.`);
   }
 
   if (human > 0) {
-    lines.push(`Of the ${human} that actually prompted you, you rubber-stamped ${rubberStampedCount} (${Math.round((rubberStampedCount / human) * 100)}%).`);
+    lines.push(`Of the ${human} that actually prompted you, you rubber-stamped ${rubberStampedCount} (${Math.round((rubberStampedCount / human) * 100)}%)${deniedCount > 0 ? ` and refused ${deniedCount}` : ''}.`);
   }
 
   if (fastestRubberStamp) {
     const secs = (fastestRubberStamp.ms / 1000).toFixed(1);
     lines.push(`\nFastest rubber stamp: a ${fastestRubberStamp.tool} call in ${secs}s.`);
-    if (fastestRubberStamp.summary) {
-      lines.push(`  → "${fastestRubberStamp.summary}"`);
-    }
   }
 
   lines.push('');

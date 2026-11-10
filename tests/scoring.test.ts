@@ -1,6 +1,15 @@
 import { describe, it, expect } from 'vitest';
-import { computeComplexity, getThresholdMs, classifyVerdict, calculateCSI, csiLabel } from '../src/scoring.js';
-import type { Decision } from '../src/storage.js';
+import { computeComplexity, getThresholdMs, classifyVerdict, calculateCSI, csiLabel, summarize, countable } from '../src/scoring.js';
+import { getProvocation } from '../src/provocations.js';
+import type { Decision, Verdict } from '../src/storage.js';
+
+function d(verdict: Verdict, extra: Partial<Decision> = {}): Decision {
+  return {
+    v: 2, ts: Date.now(), sid: 's1', tool: 'Bash', mode: 'default', verdict, cause: null,
+    time_ms: verdict === 'reviewed' ? 8000 : verdict === 'rubber_stamped' ? 500 : null,
+    complexity: 0.7, threshold_ms: 4500, len: 10, ...extra,
+  };
+}
 
 describe('computeComplexity', () => {
   it('assigns high weight to Bash', () => {
@@ -56,31 +65,57 @@ describe('calculateCSI', () => {
     expect(calculateCSI([])).toBe(0);
   });
 
-  it('returns 0 for all bypassed decisions', () => {
-    const decisions: Decision[] = [{
-      ts: Date.now(), sid: 's1', tool: 'Bash', summary: 'ls', len: 2,
-      time_ms: null, complexity: 0.7, threshold_ms: 4500,
-      verdict: 'bypassed', user: 'test', cwd: null, bypass_rule: 'Bash(*) in settings.local.json',
-    }];
-    expect(calculateCSI(decisions)).toBe(0);
+  it('ignores calls you were never asked about', () => {
+    expect(calculateCSI([d('bypassed', { cause: 'auto_mode' }), d('auto_denied'), d('answered')])).toBe(0);
   });
 
   it('returns 100 for all rubber_stamped decisions', () => {
-    const decisions: Decision[] = Array.from({ length: 5 }, (_, i) => ({
-      ts: Date.now() - i * 1000, sid: 's1', tool: 'Bash', summary: 'rm -rf', len: 6,
-      time_ms: 500, complexity: 0.7, threshold_ms: 4500,
-      verdict: 'rubber_stamped' as const, user: 'test', cwd: null, bypass_rule: null,
-    }));
-    expect(calculateCSI(decisions)).toBe(100);
+    expect(calculateCSI(Array.from({ length: 5 }, () => d('rubber_stamped')))).toBe(100);
   });
 
   it('returns 0 for all reviewed decisions', () => {
-    const decisions: Decision[] = Array.from({ length: 5 }, (_, i) => ({
-      ts: Date.now() - i * 1000, sid: 's1', tool: 'Edit', summary: 'change x', len: 8,
-      time_ms: 8000, complexity: 0.5, threshold_ms: 3500,
-      verdict: 'reviewed' as const, user: 'test', cwd: null, bypass_rule: null,
-    }));
-    expect(calculateCSI(decisions)).toBe(0);
+    expect(calculateCSI(Array.from({ length: 5 }, () => d('reviewed')))).toBe(0);
+  });
+
+  it('counts a denial as an engaged decision', () => {
+    expect(calculateCSI([d('rubber_stamped'), d('denied')])).toBe(50);
+  });
+
+  it('does not depend on when the week is read (no recency weighting)', () => {
+    const old = [d('rubber_stamped', { ts: Date.now() - 6 * 864e5 }), d('reviewed')];
+    expect(calculateCSI(old)).toBe(50);
+  });
+});
+
+describe('summarize', () => {
+  const week = [
+    d('reviewed'), d('rubber_stamped'), d('rubber_stamped'), d('denied'),
+    d('bypassed', { cause: 'auto_mode' }), d('auto_denied'),
+    d('bypassed', { cause: 'read_only', tool: 'Read' }), d('answered', { tool: 'AskUserQuestion' }),
+  ];
+
+  it('separates prompted decisions, delegation, read-only and questions', () => {
+    const s = summarize(week);
+    expect(s).toMatchObject({
+      calls: 6, prompted: 4, reviewed: 1, rubberStamped: 2, denied: 1,
+      delegated: 2, autoDenied: 1, readOnly: 1, answered: 1,
+      rubberStampRate: 50, delegationShare: 33,
+    });
+  });
+
+  it('countable drops read-only tools and answered questions', () => {
+    expect(countable(week)).toHaveLength(6);
+  });
+});
+
+describe('getProvocation', () => {
+  it('names the tool and time of the fastest stamp but never any command text', () => {
+    const text = getProvocation({
+      csi: 80, totalDecisions: 3, rubberStampedCount: 2, bypassedCount: 0, reviewedCount: 1,
+      fastestRubberStamp: { tool: 'Bash', ms: 400 }, worstTool: 'Bash', avgDecisionTime: 1000,
+    });
+    expect(text).toContain('Bash call in 0.4s');
+    expect(text).not.toContain('→');
   });
 });
 

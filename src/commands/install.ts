@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, appendFileSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, appendFileSync, rmSync } from 'fs';
 import { join, dirname } from 'path';
 import { homedir } from 'os';
 import { fileURLToPath } from 'url';
@@ -12,6 +12,23 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 
 const SETTINGS_PATH = join(homedir(), '.claude', 'settings.json');
 const HOOK_MARKER = 'cognitive-surrender';
+const HOOK_BINARY = 'cs-hook';
+
+// Documented order: PreToolUse -> PermissionRequest -> PostToolUse | PostToolUseFailure.
+// PermissionDenied = auto-mode classifier refusal. Stop / UserPromptSubmit / SessionEnd close
+// prompts that never ran (you refused them in the dialog).
+export const HOOK_EVENTS = [
+  'PreToolUse', 'PermissionRequest', 'PostToolUse', 'PostToolUseFailure', 'PermissionDenied',
+  'Stop', 'UserPromptSubmit', 'SessionEnd',
+] as const;
+
+function isOurStatusline(command: unknown): boolean {
+  return typeof command === 'string' && (command.includes(HOOK_MARKER) || command.includes('dist/statusline.cjs'));
+}
+
+function isOurs(command: unknown): boolean {
+  return typeof command === 'string' && (command.includes(HOOK_MARKER) || command.includes(HOOK_BINARY));
+}
 
 export function installCommand(hookPath: string) {
   const resolvedHook = hookPath || getDefaultHookPath();
@@ -40,15 +57,14 @@ export function installCommand(hookPath: string) {
   const hookEntry = { type: 'command', command: resolvedHook, timeout: 3 };
   let installed = 0;
 
-  for (const event of ['PermissionRequest', 'PreToolUse', 'PostToolUse']) {
+  for (const event of HOOK_EVENTS) {
     if (!Array.isArray(hooks[event])) hooks[event] = [];
     const alreadyInstalled = (hooks[event] as unknown[]).some((group: unknown) => {
       if (typeof group !== 'object' || group === null) return false;
       const g = group as Record<string, unknown>;
       return Array.isArray(g.hooks) && (g.hooks as unknown[]).some((h: unknown) => {
         if (typeof h !== 'object' || h === null) return false;
-        const hh = h as Record<string, unknown>;
-        return typeof hh.command === 'string' && hh.command.includes(HOOK_MARKER);
+        return isOurs((h as Record<string, unknown>).command);
       });
     });
     if (!alreadyInstalled) {
@@ -61,7 +77,7 @@ export function installCommand(hookPath: string) {
   let statuslineInstalled = false;
   if (existsSync(resolvedStatusline)) {
     const existing = settings.statusLine as Record<string, unknown> | undefined;
-    if (!existing?.command || !(existing.command as string).includes(HOOK_MARKER)) {
+    if (!existing?.command || !isOurStatusline(existing.command)) {
       settings.statusLine = { type: 'command', command: `node ${resolvedStatusline}` };
       statuslineInstalled = true;
     }
@@ -80,6 +96,11 @@ export function installCommand(hookPath: string) {
       console.log(chalk.dim(`  Statusline: ${resolvedStatusline}`));
     }
     console.log(chalk.dim('  Restart Claude Code for changes to take effect.'));
+  }
+
+  // v0.1 state files (could hold command snippets) are no longer used
+  for (const legacy of ['pending', 'status.json']) {
+    try { rmSync(join(DATA_DIR, legacy), { recursive: true, force: true }); } catch { /* ignore */ }
   }
 
   // Migrate from SQLite v1 if data.db exists
@@ -117,8 +138,7 @@ export function uninstallCommand() {
       if (!Array.isArray(g.hooks)) return true;
       return !(g.hooks as unknown[]).some((h: unknown) => {
         if (typeof h !== 'object' || h === null) return false;
-        const hh = h as Record<string, unknown>;
-        return typeof hh.command === 'string' && hh.command.includes(HOOK_MARKER);
+        return isOurs((h as Record<string, unknown>).command);
       });
     });
     removed += before - (hooks[event] as unknown[]).length;
@@ -126,7 +146,7 @@ export function uninstallCommand() {
 
   let statuslineRemoved = false;
   const sl = settings.statusLine as Record<string, unknown> | undefined;
-  if (sl && typeof sl.command === 'string' && sl.command.includes(HOOK_MARKER)) {
+  if (sl && isOurStatusline(sl.command)) {
     delete settings.statusLine;
     statuslineRemoved = true;
   }
@@ -169,19 +189,16 @@ function migrateFromSqlite() {
       for (const row of rows) {
         const date = new Date(row.timestamp_ms).toISOString().slice(0, 10);
         const file = join(DECISIONS_DIR, `${date}.jsonl`);
+        // privacy: command summaries, cwd and user names are not carried over
         const decision = {
           ts: row.timestamp_ms,
           sid: row.session_id,
           tool: row.tool_name,
-          summary: row.tool_input_summary,
           len: row.input_length ?? 0,
           time_ms: row.decision_time_ms,
           complexity: row.complexity,
           threshold_ms: row.threshold_ms,
           verdict: row.verdict,
-          user: row.user,
-          cwd: row.cwd,
-          bypass_rule: null,
         };
         appendFileSync(file, JSON.stringify(decision) + '\n');
         count++;

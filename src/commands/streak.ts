@@ -1,9 +1,13 @@
 import chalk from 'chalk';
 import { readDecisions } from '../storage.js';
+import { countable } from '../scoring.js';
 import { flameBar, gradientBar, divider, stripAnsi } from '../render.js';
 
 export function streakCommand() {
-  const decisions = readDecisions({}).sort((a, b) => b.ts - a.ts).slice(0, 500);
+  // a streak is broken by any engaged decision: a real review or a refusal
+  const decisions = countable(readDecisions({}))
+    .map(d => (d.verdict === 'denied' ? { ...d, verdict: 'reviewed' as const } : d))
+    .sort((a, b) => b.ts - a.ts).slice(0, 500);
 
   if (decisions.length === 0) {
     console.log(chalk.dim('No data yet. Run "cs install" then use Claude Code.'));
@@ -82,12 +86,11 @@ export function streakCommand() {
 
   if (lastReview) {
     const ago = formatAgo(Date.now() - lastReview.ts);
-    const summary = (lastReview.summary ?? lastReview.tool).slice(0, 60);
     const timeSpent = lastReview.time_ms ? ` — ${(lastReview.time_ms / 1000).toFixed(1)}s` : '';
     console.log('');
     console.log(divider(50, 'dashed'));
     console.log(`  Last actual review: ${chalk.dim(ago)}`);
-    console.log(`    ${chalk.dim('→')} ${lastReview.tool}: ${chalk.dim(summary)}${chalk.rgb(34, 197, 94)(timeSpent)}`);
+    console.log(`    ${chalk.dim('→')} ${lastReview.tool}${chalk.rgb(34, 197, 94)(timeSpent)}`);
   }
 
   console.log('');

@@ -1,6 +1,6 @@
 import chalk from 'chalk';
 import { readDecisions, type Decision } from '../storage.js';
-import { calculateCSI, csiLabel } from '../scoring.js';
+import { calculateCSI, csiLabel, countable, summarize } from '../scoring.js';
 import { getProvocation } from '../provocations.js';
 import { gradientBar, flameBar, highlightNumbers, stripAnsi, padLeft, padRight } from '../render.js';
 
@@ -9,6 +9,7 @@ interface ToolStat {
   total: number;
   reviewed: number;
   rubber_stamped: number;
+  denied: number;
   bypassed: number;
   avgTimeMs: number | null;
 }
@@ -80,7 +81,7 @@ function distBar(reviewed: number, rubberStamped: number, bypassed: number, widt
 function toolChartRow(s: ToolStat, maxTotal: number, labelWidth: number): string {
   const BAR_WIDTH = 28;
   const label = padRight(s.tool.replace('mcp__playwright__', 'pw:'), labelWidth);
-  const bar = distBar(s.reviewed, s.rubber_stamped, s.bypassed, BAR_WIDTH);
+  const bar = distBar(s.reviewed + s.denied, s.rubber_stamped, s.bypassed, BAR_WIDTH);
   const countStr = padLeft(String(s.total), 4);
   const prompted = s.total - s.bypassed;
   const rsRate = prompted > 0 ? Math.round((s.rubber_stamped / prompted) * 100) : null;
@@ -101,9 +102,12 @@ function fullDistStrip(reviewed: number, rubberStamped: number, bypassed: number
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 export function statsCommand(days: number) {
-  const decisions = readDecisions({ days });
+  const all = readDecisions({ days });
+  // answered questions and read-only tools never prompt: they are reported, not scored
+  const decisions = countable(all);
+  const sum = summarize(all);
 
-  if (decisions.length === 0) {
+  if (all.length === 0) {
     console.log(chalk.dim(`No data for the last ${days} day(s). Run 'cs install' then use Claude Code.`));
     return;
   }
@@ -111,26 +115,27 @@ export function statsCommand(days: number) {
   const csi = calculateCSI(decisions);
   const label = csiLabel(csi);
   const total = decisions.length;
-  const totalBypassed = decisions.filter(d => d.verdict === 'bypassed').length;
-  const totalRS = decisions.filter(d => d.verdict === 'rubber_stamped').length;
-  const totalReviewed = decisions.filter(d => d.verdict === 'reviewed').length;
+  const totalBypassed = sum.delegated;
+  const totalRS = sum.rubberStamped;
+  const totalReviewed = sum.reviewed + sum.denied;
   const byTool = groupByTool(decisions);
 
   // Streak calc
-  const allDecisions = readDecisions({}).sort((a, b) => b.ts - a.ts).slice(0, 500);
+  const engaged = (v: string) => v === 'reviewed' || v === 'denied';
+  const allDecisions = countable(readDecisions({})).sort((a, b) => b.ts - a.ts).slice(0, 500);
   let currentStreak = 0;
   for (const d of allDecisions) {
-    if (d.verdict === 'reviewed') break;
+    if (engaged(d.verdict)) break;
     currentStreak++;
   }
   let longestStreak = 0;
   let run = 0;
   for (const d of [...allDecisions].reverse()) {
-    if (d.verdict !== 'reviewed') { run++; if (run > longestStreak) longestStreak = run; }
+    if (!engaged(d.verdict)) { run++; if (run > longestStreak) longestStreak = run; }
     else run = 0;
   }
 
-  const humanTimes = decisions.filter(d => d.time_ms !== null).map(d => d.time_ms!);
+  const humanTimes = decisions.filter(d => d.time_ms !== null && d.time_ms !== undefined).map(d => d.time_ms!);
   const avgTime = humanTimes.length > 0 ? humanTimes.reduce((a, b) => a + b, 0) / humanTimes.length : null;
   const maxTime = humanTimes.length > 0 ? Math.max(...humanTimes) : null;
 
@@ -158,11 +163,23 @@ export function statsCommand(days: number) {
   // Summary counts inline
   const human = total - totalBypassed;
   const rsRatePct = human > 0 ? Math.round((totalRS / human) * 100) : 0;
-  const line1 = `  ${chalk.bold(String(total))} calls  ·  ${chalk.dim(String(totalBypassed))} bypassed  ·  ${chalk.red(String(totalRS))} rubber-stamped  ·  ${chalk.rgb(34, 197, 94)(String(totalReviewed))} reviewed`;
+  const line1 = `  ${chalk.bold(String(total))} calls  ·  ${chalk.dim(String(totalBypassed))} not asked  ·  ${chalk.red(String(totalRS))} rubber-stamped  ·  ${chalk.rgb(34, 197, 94)(String(sum.reviewed))} reviewed  ·  ${String(sum.denied)} denied`;
   lines.push(row(line1));
-  const line2parts = [`  ${chalk.dim(String(human))} prompted  ·  ${chalk.bold(String(rsRatePct) + '% rs rate')}`];
+  const line2parts = [`  ${chalk.dim(String(human))} prompted  ·  ${chalk.bold(String(rsRatePct) + '% rs rate')}  ·  ${sum.delegationShare}% delegated`];
   if (avgTime !== null) line2parts.push(`  ·  avg ${(avgTime / 1000).toFixed(1)}s  longest ${maxTime !== null ? (maxTime / 1000).toFixed(1) + 's' : '—'}`);
   lines.push(row(line2parts.join('')));
+
+  // Why calls ran without asking (permission mode / rules / classifier)
+  const causes = new Map<string, number>();
+  for (const d of all) {
+    if (d.verdict === 'bypassed') causes.set(d.cause ?? 'unknown', (causes.get(d.cause ?? 'unknown') ?? 0) + 1);
+    if (d.verdict === 'auto_denied') causes.set('auto_denied', (causes.get('auto_denied') ?? 0) + 1);
+  }
+  if (causes.size > 0) {
+    const parts = [...causes.entries()].sort((a, b) => b[1] - a[1]).map(([c, n]) => `${c} ${n}`);
+    lines.push(row(chalk.dim(`  not asked: ${parts.join(' · ')}`.slice(0, W - 1))));
+  }
+  if (sum.answered > 0) lines.push(row(chalk.dim(`  ${sum.answered} questions answered (not scored)`)));
 
   // ── TOOL CHART ──
   lines.push(borderMid('by tool'));
@@ -195,7 +212,7 @@ export function statsCommand(days: number) {
   lines.push(blank());
 
   const rubberStamped = decisions.filter(d => d.verdict === 'rubber_stamped');
-  const bypassed = decisions.filter(d => d.verdict === 'bypassed');
+  const bypassed = decisions.filter(d => d.verdict === 'bypassed' || d.verdict === 'auto_denied');
   const reviewed = decisions.filter(d => d.verdict === 'reviewed');
   const fastestRS = rubberStamped.length > 0
     ? rubberStamped.reduce((a, b) => (a.time_ms ?? Infinity) < (b.time_ms ?? Infinity) ? a : b)
@@ -210,7 +227,8 @@ export function statsCommand(days: number) {
     rubberStampedCount: rubberStamped.length,
     bypassedCount: bypassed.length,
     reviewedCount: reviewed.length,
-    fastestRubberStamp: fastestRS ? { tool: fastestRS.tool, ms: fastestRS.time_ms!, summary: fastestRS.summary ?? '' } : null,
+    fastestRubberStamp: fastestRS ? { tool: fastestRS.tool, ms: fastestRS.time_ms! } : null,
+    deniedCount: sum.denied,
     worstTool,
     avgDecisionTime: avgTime,
   });
@@ -250,16 +268,17 @@ function groupByTool(decisions: Decision[]): ToolStat[] {
   const map = new Map<string, ToolStat>();
   for (const d of decisions) {
     if (!map.has(d.tool)) {
-      map.set(d.tool, { tool: d.tool, total: 0, reviewed: 0, rubber_stamped: 0, bypassed: 0, avgTimeMs: null });
+      map.set(d.tool, { tool: d.tool, total: 0, reviewed: 0, rubber_stamped: 0, denied: 0, bypassed: 0, avgTimeMs: null });
     }
     const s = map.get(d.tool)!;
     s.total++;
     if (d.verdict === 'reviewed') s.reviewed++;
     else if (d.verdict === 'rubber_stamped') s.rubber_stamped++;
+    else if (d.verdict === 'denied') s.denied++;
     else s.bypassed++;
   }
   for (const [, s] of map) {
-    const times = decisions.filter(d => d.tool === s.tool && d.time_ms !== null).map(d => d.time_ms!);
+    const times = decisions.filter(d => d.tool === s.tool && d.time_ms !== null && d.time_ms !== undefined).map(d => d.time_ms!);
     s.avgTimeMs = times.length > 0 ? times.reduce((a, b) => a + b, 0) / times.length : null;
   }
   return [...map.values()].sort((a, b) => b.total - a.total);

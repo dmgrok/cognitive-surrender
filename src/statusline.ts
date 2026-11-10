@@ -1,65 +1,56 @@
+// Status line: reads today's decision log (no shared cache file, so no write races).
+// Claude Code pipes a JSON object with `session_id` on stdin.
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
 
-const STATUS_CACHE_PATH = join(homedir(), '.cognitive-surrender', 'status.json');
+const DECISIONS_DIR = join(homedir(), '.cognitive-surrender', 'decisions');
 
-function summarize(counts: Record<string, number>): { reviewed: number; surrendered: number; auto: number; prompted: number; surrenderPct: number } {
-  const reviewed = counts['reviewed'] ?? 0;
-  const surrendered = counts['rubber_stamped'] ?? 0;
-  const auto = counts['bypassed'] ?? 0;
-  const prompted = reviewed + surrendered;
+interface Row { ts: number; sid: string; verdict: string; cause?: string | null }
+
+function readSince(sinceMs: number): Row[] {
+  const out: Row[] = [];
+  const days = [new Date(sinceMs), new Date()].map(d => d.toISOString().slice(0, 10));
+  for (const day of [...new Set(days)]) {
+    const p = join(DECISIONS_DIR, `${day}.jsonl`);
+    if (!existsSync(p)) continue;
+    for (const line of readFileSync(p, 'utf8').split('\n')) {
+      if (!line.trim()) continue;
+      try { const r = JSON.parse(line) as Row; if (r.ts >= sinceMs) out.push(r); } catch { /* skip */ }
+    }
+  }
+  return out;
+}
+
+function summarize(rows: Row[]) {
+  const n = (f: (r: Row) => boolean) => rows.filter(f).length;
+  const reviewedOnly = n(r => r.verdict === 'reviewed');
+  const denied = n(r => r.verdict === 'denied');
+  const reviewed = reviewedOnly + denied;
+  const stamped = n(r => r.verdict === 'rubber_stamped');
+  const auto = n(r => (r.verdict === 'bypassed' && r.cause !== 'read_only') || r.verdict === 'auto_denied');
+  const prompted = reviewed + stamped;
   const total = prompted + auto;
-  const surrenderPct = total > 0 ? Math.round(((surrendered + auto) / total) * 100) : 0;
-  return { reviewed, surrendered, auto, prompted, surrenderPct };
+  // surrender = calls you didn't engage with: rubber-stamped + never asked (read-only tools excluded)
+  const surrenderPct = total > 0 ? Math.round(((stamped + auto) / total) * 100) : 0;
+  return { reviewedOnly, denied, stamped, auto, total, surrenderPct };
 }
 
-function dot(pct: number): string {
-  return pct < 30 ? '●' : pct < 60 ? '◐' : '○';
-}
+const dot = (pct: number) => (pct < 30 ? '●' : pct < 60 ? '◐' : '○');
 
-function main() {
-  process.stdin.resume();
-  process.stdin.on('data', () => {});
-  process.stdin.on('end', () => {
-    if (!existsSync(STATUS_CACHE_PATH)) {
-      process.stdout.write('cs: no data yet\n');
-      process.exit(0);
-    }
-
-    let dayCounts: Record<string, number> = {};
-    let sessionCounts: Record<string, number> = {};
-    try {
-      const parsed = JSON.parse(readFileSync(STATUS_CACHE_PATH, 'utf8'));
-      dayCounts = parsed.dayCounts ?? parsed.counts ?? {};
-      sessionCounts = parsed.sessionCounts ?? {};
-    } catch {
-      process.exit(0);
-    }
-
-    const day = summarize(dayCounts);
-    const sess = summarize(sessionCounts);
-
-    const dayTotal = day.prompted + day.auto;
-    const sessTotal = sess.prompted + sess.auto;
-
-    if (dayTotal === 0) {
-      process.stdout.write('cs: no activity today\n');
-      process.exit(0);
-    }
-
-    const fmt = (s: ReturnType<typeof summarize>) =>
-      `${s.reviewed} reviewed · ${s.surrendered} stamped · ${s.auto} auto (${s.surrenderPct}%)`;
-
-    const sessLine = sessTotal > 0
-      ? `${dot(sess.surrenderPct)} session ${fmt(sess)}`
-      : null;
-
-    const dayLine = `${dot(day.surrenderPct)} today ${fmt(day)}`;
-
-    process.stdout.write(sessLine ? `${sessLine}  │  ${dayLine}\n` : `${dayLine}\n`);
-    process.exit(0);
-  });
-}
-
-main();
+let raw = '';
+process.stdin.on('data', c => { raw += c; });
+process.stdin.on('end', () => {
+  let sid: string | null = null;
+  try { sid = JSON.parse(raw).session_id ?? null; } catch { /* no session info */ }
+  const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
+  const rows = readSince(midnight.getTime());
+  const day = summarize(rows);
+  if (day.total === 0) { process.stdout.write('cs: no activity today\n'); return; }
+  const fmt = (s: ReturnType<typeof summarize>) =>
+    `${s.reviewedOnly} reviewed · ${s.denied} denied · ${s.stamped} stamped · ${s.auto} not asked (${s.surrenderPct}%)`;
+  const sess = sid ? summarize(rows.filter(r => r.sid === sid)) : null;
+  const dayLine = `${dot(day.surrenderPct)} today ${fmt(day)}`;
+  process.stdout.write(sess && sess.total > 0 ? `${dot(sess.surrenderPct)} session ${fmt(sess)}  │  ${dayLine}\n` : `${dayLine}\n`);
+});
+process.stdin.resume();
